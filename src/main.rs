@@ -36,6 +36,15 @@ abigen!(
     ]"#
 );
 
+// In the one-time-key validator a member is the Merkle root of its pool of one-time key addresses,
+// not the address that sends its approvals, so membership is looked up by that root.
+abigen!(
+    OneTimeKeyValidator,
+    r#"[
+        function executionMultisigMember(bytes32 keysRoot) view returns (bool)
+    ]"#
+);
+
 // Standard ZKsync diamond (GettersFacet) batch counters, used to watch execution progress.
 abigen!(
     DiamondGetters,
@@ -67,6 +76,9 @@ struct Args {
     /// Each entry may optionally carry a human-readable label as `label=0xADDRESS`
     /// (e.g. `alice=0xabc...,bob=0xdef...`); the label is shown in alerts so you can tell
     /// which operator is affected. Bare `0xADDRESS` entries (no label) are also accepted.
+    /// If the validator uses one-time keys, append the signer's member root as
+    /// `0xADDRESS:0xKEYSROOT`: membership is then checked for that root. The address is the
+    /// account that sends the signer's approvals and pays their gas.
     #[arg(long, env = "SIGNERS", value_delimiter = ',')]
     signers: Vec<String>,
 
@@ -121,6 +133,15 @@ fn parse_address(s: &str) -> Result<Address> {
         return Err(anyhow!("address must be 20 bytes"));
     }
     Ok(Address::from_slice(&bytes))
+}
+
+fn parse_keys_root(s: &str) -> Result<[u8; 32]> {
+    let s = s.trim();
+    let s = s.strip_prefix("0x").unwrap_or(s);
+    let bytes = hex::decode(s).context("bad hex keys root")?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow!("keys root must be 32 bytes"))
 }
 
 /// Posts alert text to whichever channels are configured.
@@ -231,16 +252,28 @@ async fn main() -> Result<()> {
     if args.signers.is_empty() {
         return Err(anyhow!("no signers configured; set --signers / SIGNERS"));
     }
-    // Each entry is either `0xADDRESS` or `label=0xADDRESS`. The label (if any) is shown in
-    // alerts so the owner can tell which operator is affected without decoding a hex address.
+    // Each entry is `0xADDRESS` or `label=0xADDRESS`, optionally followed by `:0xKEYSROOT`. The
+    // label (if any) is shown in alerts so the owner can tell which operator is affected without
+    // decoding a hex address. The keys root (if any) is the signer's member in a one-time-key
+    // validator.
     let mut signers: Vec<Address> = Vec::with_capacity(args.signers.len());
     let mut labels: HashMap<Address, String> = HashMap::new();
+    let mut keys_roots: HashMap<Address, [u8; 32]> = HashMap::new();
     for entry in &args.signers {
-        let (label, addr_str) = match entry.split_once('=') {
-            Some((label, addr)) => (Some(label.trim().to_string()), addr.trim()),
+        let (label, member) = match entry.split_once('=') {
+            Some((label, member)) => (Some(label.trim().to_string()), member.trim()),
             None => (None, entry.trim()),
         };
+        let (addr_str, root_str) = match member.split_once(':') {
+            Some((addr, root)) => (addr.trim(), Some(root.trim())),
+            None => (member, None),
+        };
         let addr = parse_address(addr_str).with_context(|| format!("bad signer address {addr_str}"))?;
+        if let Some(root_str) = root_str {
+            let root = parse_keys_root(root_str)
+                .with_context(|| format!("bad keys root {root_str} for signer {addr_str}"))?;
+            keys_roots.insert(addr, root);
+        }
         signers.push(addr);
         if let Some(label) = label {
             if !label.is_empty() {
@@ -270,6 +303,7 @@ async fn main() -> Result<()> {
     let validator_addr = parse_address(&args.validator_address).context("Bad VALIDATOR_ADDRESS")?;
     let chain_addr = parse_address(&args.chain_address).context("Bad CHAIN_ADDRESS")?;
     let validator = ValidatorContract::new(validator_addr, provider.clone());
+    let one_time_key_validator = OneTimeKeyValidator::new(validator_addr, provider.clone());
     let diamond = DiamondGetters::new(chain_addr, provider.clone());
 
     let min_balance_wei = ethers::utils::parse_ether(args.min_balance_eth)
@@ -308,9 +342,11 @@ async fn main() -> Result<()> {
         if let Err(e) = run_cycle(
             &provider,
             &validator,
+            &one_time_key_validator,
             &diamond,
             &signers,
             &labels,
+            &keys_roots,
             min_balance_wei,
             args.min_balance_eth,
             args.exec_lag_alert,
@@ -360,9 +396,11 @@ async fn main() -> Result<()> {
 async fn run_cycle(
     provider: &Arc<Provider<Http>>,
     validator: &ValidatorContract<Provider<Http>>,
+    one_time_key_validator: &OneTimeKeyValidator<Provider<Http>>,
     diamond: &DiamondGetters<Provider<Http>>,
     signers: &[Address],
     labels: &HashMap<Address, String>,
+    keys_roots: &HashMap<Address, [u8; 32]>,
     min_balance_wei: U256,
     min_balance_eth: f64,
     exec_lag_alert: u64,
@@ -388,11 +426,27 @@ async fn run_cycle(
             .get_balance(signer, None)
             .await
             .with_context(|| format!("get_balance {signer:?}"))?;
-        let is_member = validator
-            .execution_multisig_member(signer)
-            .call()
-            .await
-            .with_context(|| format!("executionMultisigMember {signer:?}"))?;
+        let keys_root = keys_roots.get(&signer);
+        let is_member = match keys_root {
+            Some(root) => one_time_key_validator
+                .execution_multisig_member(*root)
+                .call()
+                .await
+                .with_context(|| {
+                    format!("executionMultisigMember(0x{}) for {signer:?}", hex::encode(root))
+                })?,
+            // Fails if the validator uses one-time keys: it has no members keyed by address.
+            None => validator
+                .execution_multisig_member(signer)
+                .call()
+                .await
+                .with_context(|| {
+                    format!(
+                        "executionMultisigMember {signer:?} (a one-time-key validator needs the \
+                         signer's keys root: 0xADDRESS:0xKEYSROOT)"
+                    )
+                })?,
+        };
         let nonce = provider
             .get_transaction_count(signer, None)
             .await
@@ -423,12 +477,16 @@ async fn run_cycle(
             .await;
 
         // Membership alert.
+        let member = match keys_root {
+            Some(root) => format!("{name} keys root 0x{}", hex::encode(root)),
+            None => name.clone(),
+        };
         alerts
             .evaluate(
                 &format!("not_member:{signer:?}"),
                 !is_member,
-                &format!("signer {name} is NOT a registered multisig member"),
-                &format!("signer {name} is a registered multisig member again"),
+                &format!("signer {member} is NOT a registered multisig member"),
+                &format!("signer {member} is a registered multisig member again"),
             )
             .await;
 

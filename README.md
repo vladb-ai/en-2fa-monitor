@@ -49,7 +49,25 @@ balance, de-registered, or gone silent):
 - `<@U012ABC>` — a Slack **user ID**, which always renders as a mention. Find it in Slack: profile
   → ⋯ → *Copy member ID*. More reliable than `@handle` if display names are ambiguous.
 
-Bare `0xADDRESS` entries (no label) still work and just show the address. Network-wide alerts
+Bare `0xADDRESS` entries (no label) still work and just show the address.
+
+### One-time-key validators
+
+In a validator whose members sign with one-time keys, a member is the Merkle root of its key pool,
+not an address. Give each signer's root after its address, as `label=0xADDRESS:0xKEYSROOT`. The
+monitor then checks membership for that root, and still watches the address, which sends the
+signer's `approveHash` transactions and pays their gas, for balance and liveness:
+
+```
+--signers '@alice=0xaaaa...:0x1111...,@bob=0xbbbb...:0x2222...'
+```
+
+The root is the one the operator gave the owner to register (`en-2fa keys-root`). It is also the
+first topic of the signer's `HashApproved` events. When a signer rotates to a new pool, update its
+root here too. Without a root, the monitor checks `executionMultisigMember(address)`, which reverts
+on a one-time-key validator, and the monitor reports that it cannot read L1.
+
+Network-wide alerts
 (execution stalled, below threshold) aren't signer-specific; to ping a group/channel on those,
 include `<!here>` or `<!subteam^ID>` in a future global-mention option — ask if you want that wired.
 

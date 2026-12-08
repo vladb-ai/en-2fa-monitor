@@ -5,9 +5,10 @@
 # uses the L1 RPC, which that compose already provides as $ETH_RPC_URL (Sepolia).
 #
 # Add these to that compose's .env:
-#   SIGNERS=@alice=0x...,@bob=0x...  # signer addresses registered for stage-validium.
-#                                    # Use `label=0xADDR`; a Slack mention (@handle or <@U123>)
-#                                    # as the label pings that person on their alerts.
+#   SIGNERS=@alice=0x...:0x...,@bob=0x...:0x...  # signers registered for stage-validium.
+#                                    # Use `label=0xADDR:0xKEYSROOT`: this validator uses one-time
+#                                    # keys, so each member is its key pool's Merkle root. A Slack
+#                                    # mention (@handle or <@U123>) as the label pings that person.
 #   SLACK_WEBHOOK_URL=https://hooks.slack.com/services/XXX/YYY/ZZZ
 #
 # The image must be pullable: make the GHCR package public, or `docker login ghcr.io`.
